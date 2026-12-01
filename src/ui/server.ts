@@ -243,8 +243,21 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
           const body = await req.json();
           const message = typeof body.message === "string" ? body.message.trim() : "";
           if (!message) return json({ ok: false, error: "message is required" }, 400);
+          // notify: "always" (default, old behaviour) forwards the reply to Telegram;
+          // "auto" forwards only when the reply starts with "TELL OWNER:" (prefix removed);
+          // "never" forwards nothing. Callers like the OS doorbell use "auto" so routine
+          // work stays in OS comments instead of pinging the person.
+          const notify = body.notify === "auto" || body.notify === "never" ? body.notify : "always";
           const result = await runUserMessage("inject", message);
-          const text = result.stdout.trim();
+          let text = result.stdout.trim();
+          if (notify === "never") text = "";
+          if (notify === "auto") {
+            const m = text.match(/^\s*TELL OWNER:\s*([\s\S]*)$/i);
+            text = m ? m[1].trim() : "";
+          }
+          if (result.exitCode !== 0 && notify !== "never") {
+            text = text || `An automatic task failed (exit ${result.exitCode}). Check the logs.`;
+          }
           const { telegram } = opts.getSnapshot().settings;
           if (text && telegram.token && telegram.allowedUserIds.length > 0) {
             const chatId = telegram.allowedUserIds[0];
