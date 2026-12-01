@@ -458,6 +458,9 @@ async function sendDocumentToChat(
 
 // Chat IDs with verbose tool display enabled
 const verboseChats = new Set<number>();
+// Messages waiting per chat while the agent is busy (in memory).
+const pendingByChat = new Map<string, number>();
+const MAX_PENDING_PER_CHAT = 5;
 
 // Model overrides per chat ID
 const chatModels = new Map<number, string>();
@@ -1306,12 +1309,22 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     return;
   }
 
-  // If rate-limited, reply immediately without calling Claude
+  // If rate-limited, hold the message until the reset instead of dropping it.
+  // Waits up to 6 hours, in memory. The note keeps the original send time so
+  // relative dates ("tomorrow") resolve against when it was written.
+  let delayedNote = "";
   if (isRateLimited()) {
     const resetAt = new Date(getRateLimitResetAt());
     const resetStr = resetAt.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
-    await sendMessage(config.token, chatId, `Usage limit reached. Resets at ${resetStr} UTC. I'll be back after that.`, threadId);
-    return;
+    const waitMs = resetAt.getTime() - Date.now() + 5000;
+    if (waitMs > 6 * 3600 * 1000) {
+      await sendMessage(config.token, chatId, `Usage limit reached. Resets at ${resetStr} UTC, too far to hold this. Please resend after that.`, threadId);
+      return;
+    }
+    await sendMessage(config.token, chatId, `Usage limit reached. I'll pick this up at ${resetStr} UTC (held in memory).`, threadId);
+    const sentAt = new Date((message?.date ?? Date.now() / 1000) * 1000).toISOString();
+    await new Promise((r) => setTimeout(r, Math.max(0, waitMs)));
+    delayedNote = `[This message was sent at ${sentAt} and held until the usage limit reset. Resolve relative dates like "today" or "tomorrow" against the send time.]`;
   }
 
   // Keep typing indicator alive while queued/running
@@ -1385,6 +1398,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     }
 
     const promptParts = [`[Telegram from ${label}]`];
+    if (delayedNote) promptParts.push(delayedNote);
     if (threadId) promptParts.push(`[thread:${threadId}]`);
     // Include the message being replied to / quoted so Claude has the context.
     // Telegram puts the full original in reply_to_message; quote.text holds the
@@ -1461,15 +1475,28 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     let result;
     let streamMsgId: number | null = null;
     let hadToolLines = false;
-    if (busy) {
-      await sendMessage(config.token, chatId, "Claude is busy — try again in a moment, or use /fork for a quick parallel task.", threadId);
+    // Busy: queue behind the current task instead of dropping the message.
+    // runUserMessage already runs messages for one session one at a time, in
+    // arrival order. The queue lives in memory, so a restart loses it.
+    const pendingKey = String(chatId);
+    const pending = pendingByChat.get(pendingKey) ?? 0;
+    if (busy && pending >= MAX_PENDING_PER_CHAT) {
+      await sendMessage(config.token, chatId, `Queue full (${pending} waiting). Please resend after the current task finishes.`, threadId);
       return;
-    } else {
+    }
+    if (busy) {
+      await sendMessage(config.token, chatId, `Received. Queued behind the current task${pending ? ` (${pending} ahead)` : ""}. Held in memory, so a restart would lose it.`, threadId);
+    }
+    pendingByChat.set(pendingKey, pending + 1);
+    try {
       const stream = makeStreamCallback(config.token, chatId, threadId, { verbose });
       result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride);
       const streamResult = await stream.waitForStreamMsg();
       streamMsgId = streamResult.msgId;
       hadToolLines = streamResult.hadToolLines;
+    } finally {
+      const left = (pendingByChat.get(pendingKey) ?? 1) - 1;
+      if (left > 0) pendingByChat.set(pendingKey, left); else pendingByChat.delete(pendingKey);
     }
 
     if (result.exitCode !== 0) {
