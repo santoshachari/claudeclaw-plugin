@@ -461,6 +461,9 @@ const verboseChats = new Set<number>();
 // Messages waiting per chat while the agent is busy (in memory).
 const pendingByChat = new Map<string, number>();
 const MAX_PENDING_PER_CHAT = 5;
+// Per-chat order of Telegram messages, and "Send now" buttons waiting to be pressed.
+const chatChains = new Map<string, Promise<void>>();
+const sendNowWaiters = new Map<string, () => void>();
 
 // Model overrides per chat ID
 const chatModels = new Map<number, string>();
@@ -1484,19 +1487,41 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       await sendMessage(config.token, chatId, `Queue full (${pending} waiting). Please resend after the current task finishes.`, threadId);
       return;
     }
+    // Each chat keeps its own line, so "Send now" can let one message skip it.
+    const prevTurn = chatChains.get(pendingKey) ?? Promise.resolve();
+    let releaseTurn: () => void = () => {};
+    const myTurn = new Promise<void>((r) => { releaseTurn = r; });
+    chatChains.set(pendingKey, prevTurn.then(() => myTurn));
+    let jumped = false;
     if (busy) {
-      await sendMessage(config.token, chatId, `Received. Queued behind the current task${pending ? ` (${pending} ahead)` : ""}. Held in memory, so a restart would lose it.`, threadId);
+      const nowId = Math.random().toString(16).slice(2, 10).padEnd(8, "0");
+      const jump = new Promise<boolean>((r) => sendNowWaiters.set(nowId, () => r(true)));
+      await callApi(config.token, "sendMessage", {
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: `Received. Queued behind the current task${pending ? ` (${pending} ahead)` : ""}. Held in memory, so a restart would lose it.`,
+        reply_markup: { inline_keyboard: [[{ text: "Send now", callback_data: `sendnow_${nowId}` }]] },
+      }).catch(() => sendMessage(config.token, chatId, "Received. Queued behind the current task.", threadId));
+      jumped = await Promise.race([prevTurn.then(() => false), jump]);
+      sendNowWaiters.delete(nowId);
     }
     pendingByChat.set(pendingKey, pending + 1);
     try {
       const stream = makeStreamCallback(config.token, chatId, threadId, { verbose });
-      result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride);
+      // "Send now" runs in parallel on a side session: it has the agent's
+      // instructions and memory, but not this chat's latest turns.
+      const runKey = jumped ? `${sessionKey ?? "global"}:now` : sessionKey;
+      const runPrompt = jumped
+        ? `[Sent with "Send now" while another task was running. That task continues in parallel; do not repeat its work.]\n${prefixedPrompt}`
+        : prefixedPrompt;
+      result = await runUserMessage("telegram", runPrompt, runKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride);
       const streamResult = await stream.waitForStreamMsg();
       streamMsgId = streamResult.msgId;
       hadToolLines = streamResult.hadToolLines;
     } finally {
       const left = (pendingByChat.get(pendingKey) ?? 1) - 1;
       if (left > 0) pendingByChat.set(pendingKey, left); else pendingByChat.delete(pendingKey);
+      releaseTurn();
     }
 
     if (result.exitCode !== 0) {
@@ -1610,6 +1635,23 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       callback_query_id: query.id,
       text: "Unauthorized.",
     }).catch(() => {});
+    return;
+  }
+
+  // "Send now" on a queued message: let it skip the line.
+  const nowMatch = data.match(/^sendnow_([0-9a-f]{8})$/);
+  if (nowMatch) {
+    const go = sendNowWaiters.get(nowMatch[1]);
+    if (go) go();
+    await callApi(config.token, "answerCallbackQuery", {
+      callback_query_id: query.id,
+      text: go ? "Starting it now, in parallel." : "Already running or finished.",
+    }).catch(() => {});
+    if (query.message) {
+      await callApi(config.token, "editMessageReplyMarkup", {
+        chat_id: query.message.chat.id, message_id: query.message.message_id, reply_markup: { inline_keyboard: [] },
+      }).catch(() => {});
+    }
     return;
   }
 
