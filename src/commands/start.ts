@@ -903,6 +903,8 @@ export async function start(args: string[] = []) {
             }
             if (job.notify === false) return;
             if (job.notify === "error" && r.exitCode === 0) return;
+            // Carried over from the VM hand patch of 2026-11-23: a job with nothing to say must not message the user.
+            if (r.exitCode === 0 && /^\s*(HEARTBEAT_OK)?\s*$/.test(r.stdout || "")) return;
             forwardToTelegram(job.name, r);
             forwardToDiscord(job.name, r);
           })
