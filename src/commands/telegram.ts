@@ -95,6 +95,9 @@ interface TelegramMessage {
   text?: string;
   caption?: string;
   photo?: TelegramPhotoSize[];
+  media_group_id?: string;
+  /** Set locally: all messages of one album, so they are handled as one turn. */
+  _album?: TelegramMessage[];
   document?: TelegramDocument;
   voice?: TelegramVoice;
   audio?: TelegramAudio;
@@ -464,6 +467,8 @@ const MAX_PENDING_PER_CHAT = 5;
 // Per-chat order of Telegram messages, and "Send now" buttons waiting to be pressed.
 const chatChains = new Map<string, Promise<void>>();
 const sendNowWaiters = new Map<string, () => void>();
+// Album photos waiting to be grouped into one message.
+const albumBuffers = new Map<string, { msgs: TelegramMessage[]; timer: ReturnType<typeof setTimeout> | undefined }>();
 
 // Model overrides per chat ID
 const chatModels = new Map<number, string>();
@@ -1338,7 +1343,17 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     let imagePath: string | null = null;
     let voicePath: string | null = null;
     let voiceTranscript: string | null = null;
-    if (hasImage) {
+    const albumPaths: string[] = [];
+    if (message._album && message._album.length > 1) {
+      for (const m of message._album) {
+        try {
+          const p = await downloadImageFromMessage(config.token, m);
+          if (p) albumPaths.push(p);
+        } catch (err) {
+          console.error(`[Telegram] Failed to download album image for ${label}: ${err instanceof Error ? err.message : err}`);
+        }
+      }
+    } else if (hasImage) {
       try {
         imagePath = await downloadImageFromMessage(config.token, message);
       } catch (err) {
@@ -1423,6 +1438,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       if (args) promptParts.push(`User arguments: ${wrapUntrusted("skill-arguments", args)}`);
     } else if (text.trim()) {
       promptParts.push(`Message: ${wrapUntrusted("user-message", text)}`);
+    }
+    if (albumPaths.length > 0) {
+      promptParts.push(`The user sent ${albumPaths.length} photos together as one message. Look at all of them before answering. Image paths:\n${albumPaths.join("\n")}`);
     }
     if (imagePath) {
       promptParts.push(`Image path: ${imagePath}`);
@@ -1869,6 +1887,24 @@ async function poll(generation: number): Promise<void> {
           update.edited_channel_post,
         ].filter((m): m is TelegramMessage => Boolean(m));
         for (const incoming of incomingMessages) {
+          // Photos sent together arrive as separate updates sharing a media_group_id.
+          // Collect them for a moment and handle the album as one message.
+          if (incoming.media_group_id) {
+            const key = `${incoming.chat.id}:${incoming.media_group_id}`;
+            const entry = albumBuffers.get(key) ?? { msgs: [] as TelegramMessage[], timer: undefined as ReturnType<typeof setTimeout> | undefined };
+            entry.msgs.push(incoming);
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.timer = setTimeout(() => {
+              albumBuffers.delete(key);
+              const msgs = entry.msgs.sort((a, b) => a.message_id - b.message_id);
+              const first = { ...msgs[0], _album: msgs };
+              const caption = msgs.map((m) => m.caption).find((c) => c && c.trim());
+              if (caption && !first.caption) first.caption = caption;
+              handleMessage(first).catch((err) => console.error(`[Telegram] Unhandled: ${err}`));
+            }, 1500);
+            albumBuffers.set(key, entry);
+            continue;
+          }
           handleMessage(incoming).catch((err) => {
             console.error(`[Telegram] Unhandled: ${err}`);
           });
